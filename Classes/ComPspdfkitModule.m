@@ -54,6 +54,54 @@ static BOOL PSTReplaceMethodWithBlock(Class c, SEL origSEL, SEL newSEL, id block
     return YES;
 }
 
+// CORE-9712: guard against a stack overflow inside PSPDFKit 13.3.x on GoTo actions whose named destination does not
+// exist in the document (e.g. an InDesign export with a dangling button target).
+//
+// -[PSPDFGoToAction pageIndex] returns the stored `_pageIndex` when it is set. Otherwise it asks
+// -[PSPDFAction cppAction] for the backing C++ action and resolves the destination there. When the Obj-C action has
+// no C++ action (`_cppAction` is null), cppAction rebuilds one from the Obj-C properties, which calls -pageIndex again,
+// and the two methods call each other until the stack overflows. Copies of an action have no C++ action. A copy of a
+// destination that resolves gets the resolved page index, but a copy of a dangling one keeps NSNotFound. PSPDFKit
+// copies the form element when it records an undo step on tap (UndoDiffCalculator -> -[PSPDFModel isEqual:] ->
+// valueForKey:@"pageIndex"), so tapping such a button crashed the app.
+//
+// The guard answers only in that state, which always recursed, and returns NSNotFound: the value PSPDFKit returns for
+// an unresolved destination on the original action. All other calls go to the original implementation. If a later
+// PSPDFKit renames or retypes these ivars, the guard is not installed.
+static NSUInteger (*PSTOriginalGoToActionPageIndex)(id, SEL);
+static ptrdiff_t PSTGoToActionPageIndexOffset;
+static ptrdiff_t PSTActionCppActionOffset;
+
+static NSUInteger PSTGuardedGoToActionPageIndex(PSPDFGoToAction *self, SEL _cmd) {
+    if (self.type == PSPDFActionTypeGoTo) {
+        uint8_t *base = (uint8_t *)(__bridge void *)self;
+        NSUInteger storedPageIndex = *(NSUInteger *)(base + PSTGoToActionPageIndexOffset);
+        void *cppAction = *(void **)(base + PSTActionCppActionOffset); // first word of std::shared_ptr is the pointer
+        if (storedPageIndex == NSNotFound && cppAction == NULL) {
+            return NSNotFound;
+        }
+    }
+    return PSTOriginalGoToActionPageIndex(self, _cmd);
+}
+
+static void PSTInstallGoToActionPageIndexGuard(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Ivar pageIndexIvar = class_getInstanceVariable(PSPDFGoToAction.class, "_pageIndex");
+        Ivar cppActionIvar = class_getInstanceVariable(PSPDFAction.class, "_cppAction");
+        Method pageIndexMethod = class_getInstanceMethod(PSPDFGoToAction.class, @selector(pageIndex));
+        if (!pageIndexIvar || !cppActionIvar || !pageIndexMethod ||
+            strcmp(ivar_getTypeEncoding(pageIndexIvar) ?: "", @encode(NSUInteger)) != 0 ||
+            strncmp(ivar_getTypeEncoding(cppActionIvar) ?: "", "{shared_ptr", 11) != 0) {
+            NSLog(@"[PSPDFKit] GoTo pageIndex guard not installed: PSPDFKit internals changed");
+            return;
+        }
+        PSTGoToActionPageIndexOffset = ivar_getOffset(pageIndexIvar);
+        PSTActionCppActionOffset = ivar_getOffset(cppActionIvar);
+        PSTOriginalGoToActionPageIndex = (NSUInteger (*)(id, SEL))method_setImplementation(pageIndexMethod, (IMP)PSTGuardedGoToActionPageIndex);
+    });
+}
+
 @interface TiRootViewController (PSPDFInternal)
 - (void)refreshOrientationWithDuration:(NSTimeInterval)duration;
 - (void)pspdf_refreshOrientationWithDuration:(NSTimeInterval)duration; // will be added dynamically
@@ -71,6 +119,9 @@ static BOOL PSTReplaceMethodWithBlock(Class c, SEL origSEL, SEL newSEL, id block
 
     // Appcelerator doesn't cope well with high memory usage.
     PSPDFKitGlobal.sharedInstance[@"com.pspdfkit.low-memory-mode"] = @YES;
+
+    // CORE-9712: tapping a button whose GoTo destination does not exist crashed inside PSPDFKit.
+    PSTInstallGoToActionPageIndexGuard();
 }
 
 // this method is called when the module is being unloaded
